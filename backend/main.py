@@ -2,6 +2,7 @@ import os
 import time
 import logging
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Optional
 from dotenv import load_dotenv
@@ -23,7 +24,7 @@ from risk_analysis_agent import run_risk_analysis
 from supervisor_agent import run_supervisor_research
 from report_generator import build_structured_report, render_markdown_report, render_pdf_report
 from langgraph_agent import run_langgraph_for_watchlist, run_langgraph_for_company
-from database import get_db
+from database import get_db, engine, Base
 import models
 import market_data
 from security import hash_password, verify_password, create_access_token, verify_token
@@ -35,12 +36,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger("stockai")
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Ensure all models are registered before creating tables on startup
+    Base.metadata.create_all(bind=engine)
+    yield
+
+
 # Create FastAPI application
-app = FastAPI(title="Multi-Agent Stock Research Analyst")
+app = FastAPI(title="Multi-Agent Stock Research Analyst", lifespan=lifespan)
 
 # Dynamic CORS (Local + Vercel Live URL)
 raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
-allowed_origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
+allowed_origins = [origin.strip().rstrip("/") for origin in raw_origins.split(",") if origin.strip()]
 
 app.add_middleware(
     CORSMiddleware,
@@ -69,6 +78,7 @@ def home():
 @app.get("/health")
 def health_check():
     return {"status": "ok", "service": "StockAI Multi-Agent Backend"}
+
 
 class RegisterRequest(BaseModel):
     full_name: str
@@ -131,6 +141,8 @@ def login_user(user_credentials: LoginRequest, db: Session = Depends(get_db)):
 @app.get("/dashboard")
 def get_dashboard(user_id: int = Depends(verify_token), db: Session = Depends(get_db)):
     user = db.query(models.User).filter(models.User.user_id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
 
     return {
         "message": f"Welcome to your secure dashboard, {user.full_name}!",
@@ -156,6 +168,7 @@ def update_preferences(prefs: PreferencesUpdate, user_id: int = Depends(verify_t
     user.preferred_market = prefs.preferred_market
     user.preferred_period = prefs.preferred_period
     db.commit()
+    db.refresh(user)
 
     return {
         "message": "Preferences updated successfully",
@@ -780,7 +793,7 @@ def mark_all_alerts_as_read(
 ):
     db.query(models.GrowthAlert).filter(
         models.GrowthAlert.user_id == user_id,
-        models.GrowthAlert.is_read == False
+        models.GrowthAlert.is_read.is_(False)
     ).update({models.GrowthAlert.is_read: True})
     db.commit()
     return {"message": "All alerts marked as read"}
@@ -1049,4 +1062,4 @@ def delete_saved_report(
 
     db.delete(saved)
     db.commit()
-    return {"message": f"Deleted report #{report_id} for {saved.symbol}"} 
+    return {"message": f"Deleted report #{report_id} for {saved.symbol}"}
